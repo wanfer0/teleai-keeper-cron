@@ -288,27 +288,64 @@ def rsa_encrypt_password(password: str, public_key_b64: str, AAD_fields: str,
     }
 
 
+def _code_ok(r, expect) -> bool:
+    """服务端 code 有时是字符串有时是数字，统一比较。"""
+    if not isinstance(r, dict):
+        return False
+    try:
+        return int(r.get("code")) == int(expect)
+    except (TypeError, ValueError):
+        return False
+
+
 def get_rsa_public_key():
     """返回 (publicKey, keyId)。code=10980001 为成功。"""
     r = http("GET", f"{BASE_UPMS}/auth/getRsaPublicKey")
-    if not isinstance(r, dict) or r.get("code") != 10980001:
+    if not _code_ok(r, 10980001):
         raise RuntimeError(f"公钥获取失败: {str(r)[:200]}")
     data = r.get("data") or {}
     return data.get("publicKey", ""), data.get("keyId", "")
 
 
 def login_by_password(login_name: str, password: str, *, verbose=True) -> str:
-    """账号密码全自动登录（含滑块），返回 operationToken。"""
+    """账号密码全自动登录（含滑块），返回 operationToken。
+
+    关键：必须用持久 CookieJar 维持会话 —— POST 登录在 .teleai.com.cn 域下种 operToken，
+    紧随其后的 redirectUri 请求要先带上它，服务端才会签发 operationToken。
+    逐请求独立 opener（无 cookie 会话）会被判定为未登录并把 operationToken 清空。
+    """
     import secrets
+    import http.cookiejar
+    import urllib.request as ur
     log = print if verbose else (lambda *a, **k: None)
+
+    cj = http.cookiejar.CookieJar()
+    opener = ur.build_opener(ur.HTTPCookieProcessor(cj))
+    ua = HEADERS_COMMON["User-Agent"]
+
+    def sess_req(method, url, data=None, headers=None):
+        hdr = {"User-Agent": ua, "Accept": "application/json, text/plain, */*"}
+        if headers:
+            hdr.update(headers)
+        body = None
+        if data is not None:
+            body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            hdr["Content-Type"] = "application/json"
+        rq = ur.Request(url, data=body, headers=hdr, method=method)
+        try:
+            with opener.open(rq, timeout=25) as resp:
+                return resp.status, dict(resp.headers.items()), resp.read()
+        except _ue.HTTPError as e:
+            return e.code, dict(e.headers.items()), e.read()
+
     log("[1/5] 获取安全公钥")
-    public_key, _key_id = get_rsa_public_key()
+    public_key, key_id = get_rsa_public_key()
     log("[2/5] 自动识别滑块验证")
     captcha = solve_captcha()
     log("[3/5] 加密登录凭据")
     ts = int(time.time() * 1000)
     request_id = str(uuid.uuid4())
-    key_id = request_id
+    # AAD/payload 的 keyId 用服务端返回的 keyId；requestId 用本地 uuid（App 反编译确认）。
     aad = (f"loginName={login_name.lower()}&keyId={key_id}&timestamp={ts}"
            f"&requestId={request_id}&clientId={CLIENT_ID}")
     aes_key = secrets.token_bytes(16)
@@ -327,13 +364,29 @@ def login_by_password(login_name: str, password: str, *, verbose=True) -> str:
         "publicKey": public_key,
     }
     log("[4/5] 校验账号密码")
-    r = http("POST", f"{BASE_UPMS}/auth/accountNameLogin", data=payload)
-    if not isinstance(r, dict) or r.get("code") != 10980001:
-        msg = (r or {}).get("message", "登录失败") if isinstance(r, dict) else "登录失败"
-        raise RuntimeError(f"{msg}（code={(r or {}).get('code') if isinstance(r, dict) else '?'}）")
+    code, _hdr, raw = sess_req(
+        "POST", f"{BASE_UPMS}/auth/accountNameLogin", data=payload,
+        headers={"Origin": "https://www.teleai.com.cn",
+                 "Referer": "https://www.teleai.com.cn/master-auth"})
+    try:
+        r = json.loads(raw.decode("utf-8", "ignore"))
+    except Exception:
+        r = {}
+    if not _code_ok(r, 10980001):
+        msg = r.get("message", "登录失败") if isinstance(r, dict) else "登录失败"
+        raise RuntimeError(f"{msg}（code={r.get('code') if isinstance(r, dict) else '?'}）")
     redirect = (r.get("data") or {}).get("redirectUri") or REDIRECT_URI
     log("[5/5] 换取会话凭据 operationToken")
-    token = fetch_operation_token(redirect)
+    sess_req("GET", redirect, headers={"Origin": "https://agent.teleai.com.cn",
+                                       "Referer": "https://agent.teleai.com.cn/teleagent"})
+    token = None
+    for c in cj:
+        if c.name == "operationToken":
+            token = c.value
+            break
+    if not token:
+        # 退路：从响应链 cookie 头里找
+        token = fetch_operation_token(redirect)
     if not token:
         raise RuntimeError("未拿到 operationToken")
     return token
