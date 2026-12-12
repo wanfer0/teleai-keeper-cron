@@ -66,7 +66,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          python keeper.py once --config config.json 2>&1 | tee run.log
+          python keeper.py --config config.json once 2>&1 | tee run.log
           echo "exitcode=${PIPESTATUS[0]}" >> $GITHUB_OUTPUT
 
       - name: Save refreshed token back to secret
