@@ -3,7 +3,10 @@ run-name: TeleAI 云电脑保活
 
 on:
   schedule:
-    - cron: '*/20 * * * *'
+    # App(TeleHelper) 原生节奏：TICK 闹钟 5 分钟、engine 3 分钟一轮。
+    # 云端 connectTimeout=600s（10 分钟闲置倒计时），心跳用于重置该倒计时。
+    # 故加密到 5 分钟一次，最大心跳空窗 5 分钟 < 10 分钟阈值，避免中途被回收。
+    - cron: '*/5 * * * *'
     - cron: '3 0 * * *'
   workflow_dispatch:
 
