@@ -1,0 +1,10 @@
+{
+  "operationToken": "",
+  "loginName": "",
+  "password": "",
+  "webLoginUrl": "",
+  "autoHeal": true,
+  "autoRebuild": false,
+  "claimDaily": true,
+  "instanceIds": []
+}

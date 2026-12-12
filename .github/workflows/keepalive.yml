@@ -1,0 +1,96 @@
+name: TeleAI Cloud PC Keepalive
+run-name: TeleAI 云电脑保活
+
+on:
+  schedule:
+    - cron: '*/20 * * * *'
+    - cron: '3 0 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: teleai-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install deps
+        run: pip install -q cryptography opencv-python-headless
+
+      - name: Connectivity probe
+        run: |
+          python - <<'PY'
+          import urllib.request
+          url = "https://agent.teleai.com.cn/teleagent-manager/v1/instance/list"
+          req = urllib.request.Request(url, method="GET", headers={
+            "x-client-platform": "web",
+            "Origin": "https://agent.teleai.com.cn",
+            "Referer": "https://agent.teleai.com.cn/teleagent",
+            "User-Agent": "Mozilla/5.0",
+          })
+          try:
+            with urllib.request.urlopen(req, timeout=25) as r:
+              print("PROBE HTTP", r.status, "| body head:", r.read(120).decode("utf-8","ignore"))
+          except Exception as e:
+            print("PROBE ERROR", type(e).__name__, str(e)[:200])
+          PY
+
+      - name: Restore token from secret
+        id: tok
+        env:
+          TOKEN_B64: ${{ secrets.TELEAI_TOKEN_B64 }}
+        run: |
+          if [ -n "$TOKEN_B64" ]; then
+            echo "$TOKEN_B64" | base64 -d > /tmp/teleai_token.txt
+            echo "restored=1" >> $GITHUB_OUTPUT
+          else
+            echo "restored=0" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Run keepalive
+        id: run
+        env:
+          TELEAI_USER: ${{ secrets.TELEAI_USER }}
+          TELEAI_PASS: ${{ secrets.TELEAI_PASS }}
+          TELEAI_TOKEN: ${{ secrets.TELEAI_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          python keeper.py once --config config.json 2>&1 | tee run.log
+          echo "exitcode=${PIPESTATUS[0]}" >> $GITHUB_OUTPUT
+
+      - name: Save refreshed token back to secret
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ -f config.json ]; then
+            python - <<'PY'
+          import json
+          c=json.load(open("config.json"))
+          t=c.get("operationToken","")
+          open("token.new","w").write(t)
+          print("token_len", len(t))
+          PY
+            if [ -s token.new ]; then
+              B64=$(base64 -w0 token.new)
+              gh secret set TELEAI_TOKEN_B64 --repo "$REPO" --body "$B64" 2>/dev/null || echo "secret update skipped"
+            fi
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "## TeleAI 保活结果" >> $GITHUB_STEP_SUMMARY
+          cat run.log >> $GITHUB_STEP_SUMMARY 2>/dev/null || echo "无日志"
