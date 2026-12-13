@@ -630,6 +630,53 @@ def cmd_heartbeat(cfg_path, args):
         sys.exit(2)
 
 
+def cmd_daemon(cfg_path, args):
+    """单进程内循环心跳，绕过 GitHub Actions 高频 cron 限流。
+    一次触发跑 minutes 分钟，每 interval 秒发一次心跳 + 关机拉起。
+    """
+    cfg = load_config(cfg_path)
+    minutes = getattr(args, "minutes", 50) or 50
+    interval = getattr(args, "interval", 60) or 60
+    deadline = time.time() + minutes * 60
+    print(f"[{_now()}] daemon 启动：{minutes} 分钟，每 {interval}s 心跳，关机自动拉起", flush=True)
+    tok = resolve_token(cfg)
+    beat = 0
+    started = 0
+    last_checkin_day = ""
+    while time.time() < deadline:
+        try:
+            if not tok or jwt_remaining(tok) < 600 or not verify_token(tok):
+                tok = resolve_token(cfg)  # 过期自动重登
+            insts = list_instances(tok)
+            for inst in insts:
+                iid = inst["id"]
+                st = inst.get("status")
+                if str(st) in ("3", "-1"):
+                    print(f"[{_now()}] {inst.get('name') or iid} 关机，执行开机拉起", flush=True)
+                    if start(tok, iid):
+                        started += 1
+                        time.sleep(3)
+                if heartbeat(tok, iid):
+                    beat += 1
+            # 每天首次拍顺带签到（当天只签一次）
+            import datetime as _dt
+            _today = (_dt.datetime.utcnow() + _dt.timedelta(hours=8)).strftime("%Y-%m-%d")
+            if cfg.get("claimDaily", True) and _today != last_checkin_day:
+                ok, msg = claim_daily(tok)
+                print(f"[{_now()}] 签到: {'OK' if ok else 'SKIP'} ({msg})", flush=True)
+                last_checkin_day = _today
+        except Exception as e:
+            print(f"[{_now()}] daemon 单轮异常: {str(e)[:150]}", flush=True)
+            try:
+                tok = resolve_token(cfg)
+            except Exception:
+                pass
+        print(f"[{_now()}] 心跳累计 {beat} 次，拉起 {started} 次", flush=True)
+        time.sleep(interval)
+    save_config(cfg_path, cfg)
+    print(f"[{_now()}] daemon 结束：共心跳 {beat} 次，拉起 {started} 次", flush=True)
+
+
 def cmd_once(cfg_path, args):
     """完整一轮：token 检查/续期 -> 实例列表 -> 心跳 -> 每日积分 -> 掉线自愈。"""
     cfg = load_config(cfg_path)
@@ -701,6 +748,10 @@ def main():
 
     sub.add_parser("status", help="查看 token 与实例状态").set_defaults(fn=cmd_status)
     sub.add_parser("heartbeat", help="只发心跳").set_defaults(fn=cmd_heartbeat)
+    dp = sub.add_parser("daemon", help="单进程循环心跳（绕开GitHub限流）")
+    dp.add_argument("--minutes", type=int, default=50, help="运行时长分钟，默认50")
+    dp.add_argument("--interval", type=int, default=60, help="心跳间隔秒，默认60")
+    dp.set_defaults(fn=cmd_daemon)
     hp = sub.add_parser("once", help="完整一轮（心跳+积分+自愈）")
     hp.add_argument("--only", nargs="*", help="只对指定实例ID操作")
     hp.set_defaults(fn=cmd_once)

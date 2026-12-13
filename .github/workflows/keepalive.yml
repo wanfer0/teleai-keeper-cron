@@ -3,11 +3,10 @@ run-name: TeleAI 云电脑保活
 
 on:
   schedule:
-    # App(TeleHelper) 原生节奏：TICK 闹钟 5 分钟、engine 3 分钟一轮。
-    # 云端 connectTimeout=600s（10 分钟闲置倒计时），心跳用于重置该倒计时。
-    # 故加密到 5 分钟一次，最大心跳空窗 5 分钟 < 10 分钟阈值，避免中途被回收。
-    - cron: '*/5 * * * *'
-    - cron: '3 0 * * *'
+    # GitHub 会对 */5 高频 cron 在高峰期限流/丢弃（实测 24h 仅跑 7 次/理论 288 次）。
+    # 改为低频触发 + 单 job 内 daemon 循环心跳 50 分钟（每 60s 一次，含关机拉起），
+    # 一次命中即覆盖 50 分钟，彻底绕开高频限流；30 分钟触发做重叠兜底。
+    - cron: '*/30 * * * *'
   workflow_dispatch:
 
 concurrency:
@@ -17,7 +16,7 @@ concurrency:
 jobs:
   keepalive:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 58
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -69,7 +68,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          python keeper.py --config config.json once 2>&1 | tee run.log
+          python keeper.py --config config.json daemon --minutes 50 --interval 60 2>&1 | tee run.log
           echo "exitcode=${PIPESTATUS[0]}" >> $GITHUB_OUTPUT
 
       - name: Save refreshed token back to secret
