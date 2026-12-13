@@ -160,35 +160,77 @@ def solve_offset(original_image_b64: str, jigsaw_image_b64: str | None = None,
     用 alpha 作 mask 在背景上匹配。置信度 >=min_conf 时才可信（实测 >0.6 必过）。
     返回 (x, confidence)；低置信度返回 (x, conf) 由调用方决定重试取新图。
     """
-    cv2 = _need("cv2", "opencv-python-headless")
     import numpy as np
 
-    def dec(b64):
-        return cv2.imdecode(np.frombuffer(base64.b64decode(b64), np.uint8),
-                            cv2.IMREAD_UNCHANGED)
+    try:
+        cv2 = __import__("cv2")
+    except ImportError:
+        cv2 = None
 
-    bg = dec(original_image_b64)
-    if bg is None:
+    if cv2 is not None:
+        def dec(b64):
+            return cv2.imdecode(np.frombuffer(base64.b64decode(b64), np.uint8),
+                                cv2.IMREAD_UNCHANGED)
+        bg = dec(original_image_b64)
+        if bg is None:
+            return None, 0.0
+        if jigsaw_image_b64:
+            jg = dec(jigsaw_image_b64)
+            if jg is not None and jg.shape[2] == 4:
+                alpha = jg[:, :, 3]
+                mask = (alpha > 128).astype(np.uint8) * 255
+                tmpl = jg[:, :, :3]
+                try:
+                    res = cv2.matchTemplate(bg[:, :, :3], tmpl,
+                                            cv2.TM_CCOEFF_NORMED, mask=mask)
+                    colmax = res.max(axis=0)
+                    w = bg.shape[1]
+                    valid = int(w * 0.78)  # 排除最右侧滑块停放区
+                    if valid < 1:
+                        valid = len(colmax)
+                    x = int(np.argmax(colmax[:valid]))
+                    conf = float(colmax[x])
+                    return x, conf
+                except Exception:
+                    pass
+    else:
+        # 云端轻量降级：PIL + numpy 实现 TM_CCOEFF_NORMED（带 alpha mask）
+        import io
+        from PIL import Image
+        def dec_np(b64):
+            return np.asarray(Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGBA"))
+        bg4 = dec_np(original_image_b64)
+        bg = bg4[:, :, :3].astype(np.float32)
+        if jigsaw_image_b64:
+            jg = dec_np(jigsaw_image_b64)
+            mask = (jg[:, :, 3] > 128).astype(np.float32)
+            tmpl = jg[:, :, :3].astype(np.float32)
+            th, tw = tmpl.shape[:2]
+            m = mask[:, :, None]
+            t_mean = (tmpl * m).sum(axis=(0, 1)) / m.sum()
+            t_centered = (tmpl - t_mean) * m
+            denom = np.sqrt((t_centered ** 2).sum())
+            best_x, best_conf, H, W = 0, -2.0, bg.shape[0], bg.shape[1]
+            valid = int(W * 0.78)
+            for x in range(0, max(1, valid - tw + 1)):
+                patch = bg[:, x:x + tw]
+                if patch.shape[1] != tw:
+                    break
+                p_mean = (patch * m).sum(axis=(0, 1)) / m.sum()
+                p_centered = (patch - p_mean) * m
+                conf = float((p_centered * t_centered).sum() /
+                             (np.sqrt((p_centered ** 2).sum()) * denom + 1e-8))
+                if conf > best_conf:
+                    best_conf, best_x = conf, x
+            return best_x, best_conf
+        # 无 jigsaw：白块连通域降级
+        mn = bg.min(axis=2); mx = bg.max(axis=2)
+        white = (mn > 225) & ((mx - mn) < 18)
+        cols = white.sum(axis=0)
+        xs = np.where(cols > 8)[0]
+        if len(xs):
+            return int(xs.min()), 0.5
         return None, 0.0
-    if jigsaw_image_b64:
-        jg = dec(jigsaw_image_b64)
-        if jg is not None and jg.shape[2] == 4:
-            alpha = jg[:, :, 3]
-            mask = (alpha > 128).astype(np.uint8) * 255
-            tmpl = jg[:, :, :3]
-            try:
-                res = cv2.matchTemplate(bg[:, :, :3], tmpl,
-                                        cv2.TM_CCOEFF_NORMED, mask=mask)
-                colmax = res.max(axis=0)
-                w = bg.shape[1]
-                valid = int(w * 0.78)  # 排除最右侧滑块停放区
-                if valid < 1:
-                    valid = len(colmax)
-                x = int(np.argmax(colmax[:valid]))
-                conf = float(colmax[x])
-                return x, conf
-            except Exception:
-                pass
     # 回退：App 原版纯白连通域（部分纯色背景图仍有效）
     mn = bg[:, :, :3].min(axis=2)
     mx = bg[:, :, :3].max(axis=2)
@@ -464,6 +506,12 @@ def heartbeat(token: str, instance_id: str) -> bool:
     return _ok(r)
 
 
+def start(token: str, instance_id: str) -> bool:
+    """开机：实例被平台休眠/关机后拉起（status=3）。"""
+    r = http("POST", f"{BASE_MGR}/instance/start", data={"id": instance_id}, token=token)
+    return _ok(r)
+
+
 def connect(token: str, instance_id: str) -> str | None:
     r = http("POST", f"{BASE_MGR}/instance/connect", data={"id": instance_id}, token=token)
     data = r.get("data") if isinstance(r, dict) else None
@@ -593,13 +641,22 @@ def cmd_once(cfg_path, args):
     for inst in insts:
         iid = inst["id"]
         nm = inst["name"] or iid
+        st = inst.get("status")
+        # 关机(status=3)必须先开机拉起，心跳对已关机实例无效。
+        # 天翼公众版：断开连接 1 小时休眠、24 小时关机，属平台硬规则，
+        # 心跳只能重置 10 分钟闲置倒计时，挡不住 1 小时休眠；唯一解法是掉线即拉起。
+        if str(st) == "3" or str(st) == "-1":
+            print(f"  {nm} 已关机(status={st})，执行开机拉起...")
+            started = start(tok, iid)
+            print(f"    开机: {'OK' if started else 'FAIL'}")
+            time.sleep(3)  # 等待状态切换
         good = heartbeat(tok, iid)
         print(f"  心跳 {nm}: {'OK' if good else 'FAIL'}")
         if good:
             ok_n += 1
-        # 掉线自愈：状态异常则 connect 换票；仍异常按配置决定是否 rebuild
-        if inst.get("status") not in (0, 1, 2, None) and cfg.get("autoHeal"):
-            print(f"  {nm} 状态异常({inst.get('status')})，尝试换票...")
+        # 掉线自愈：仍异常则 connect 换票保活连接链路
+        if st not in (0, 1, 2, None) and cfg.get("autoHeal"):
+            print(f"  {nm} 状态异常({st})，尝试换票...")
             url = connect(tok, iid)
             print(f"    换票: {'OK' if url else 'FAIL'}")
             if cfg.get("autoRebuild") and not url:
